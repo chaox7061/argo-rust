@@ -5,7 +5,7 @@
 use crate::{send_all, serialize_headers, vless, HDR_RESP_HEADERS, HDR_RESP_META};
 use bytes::Bytes;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,11 +15,67 @@ use tokio::sync::mpsc;
 const MAX_POST: usize = 1_000_000; // Xray's default scMaxEachPostBytes
 const MAX_PENDING: usize = 30; // Xray's default scMaxBufferedPosts
 const MAX_SESSIONS: usize = 512;
+/// Global cap on upload bytes held in memory across all sessions: in-flight
+/// POST bodies + channel queue + out-of-order pending + not-yet-written out.
+/// Per-session caps alone allow 512 * 30 * 1MB in the worst case.
+const MAX_UPLOAD_TOTAL: usize = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNCLAIMED_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-type Packet = (u64, Vec<u8>);
+type Packet = (u64, Vec<u8>, UploadGuard);
+
+/// Byte budget shared by all sessions. A guard travels with its packet from
+/// POST body accumulation through the channel and reorder queue until the
+/// bytes are written to the target; dropping it releases the count, so
+/// session cleanup, timeouts and errors cannot leak it.
+struct Budget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+static UPLOAD_BUDGET: Budget = Budget { used: AtomicUsize::new(0), limit: MAX_UPLOAD_TOTAL };
+
+struct UploadGuard {
+    budget: &'static Budget,
+    bytes: usize,
+}
+
+impl UploadGuard {
+    fn new() -> Self {
+        Self { budget: &UPLOAD_BUDGET, bytes: 0 }
+    }
+
+    /// Reserve `n` more bytes; false (and nothing reserved) if over budget.
+    fn grow(&mut self, n: usize) -> bool {
+        let mut used = self.budget.used.load(Ordering::Relaxed);
+        loop {
+            if used + n > self.budget.limit {
+                return false;
+            }
+            match self.budget.used.compare_exchange_weak(
+                used,
+                used + n,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.bytes += n;
+                    return true;
+                }
+                Err(actual) => used = actual,
+            }
+        }
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
 
 struct Session {
     tx: mpsc::Sender<Packet>,
@@ -77,17 +133,25 @@ fn remove_session(id: &str, session: &Arc<Session>) {
 #[derive(Default)]
 struct Reorder {
     next: u64,
-    pending: BTreeMap<u64, Vec<u8>>,
+    pending: BTreeMap<u64, (Vec<u8>, UploadGuard)>,
 }
 
 impl Reorder {
-    /// Append whatever is now in order to `out`.
-    fn push(&mut self, (seq, data): Packet, out: &mut Vec<u8>) -> Result<(), String> {
+    /// Append whatever is now in order to `out`; guards of drained packets
+    /// move to `held` and are released by the caller once `out` is written.
+    /// Duplicates (already consumed or already pending) drop their guard.
+    fn push(
+        &mut self,
+        (seq, data, guard): Packet,
+        out: &mut Vec<u8>,
+        held: &mut Vec<UploadGuard>,
+    ) -> Result<(), String> {
         if seq >= self.next {
-            self.pending.insert(seq, data);
+            self.pending.insert(seq, (data, guard));
         }
-        while let Some(d) = self.pending.remove(&self.next) {
+        while let Some((d, g)) = self.pending.remove(&self.next) {
             out.extend_from_slice(&d);
+            held.push(g);
             self.next += 1;
         }
         if self.pending.len() > MAX_PENDING {
@@ -124,10 +188,15 @@ pub async fn serve(
 
 async fn upload(id: &str, seq: u64, mut recv: h2::RecvStream, mut respond: h2::server::SendResponse<Bytes>) {
     let mut body = Vec::new();
+    let mut guard = UploadGuard::new();
     while let Some(chunk) = recv.data().await {
         let Ok(data) = chunk else { return };
         if body.len() + data.len() > MAX_POST {
             vless::reject(&mut respond, 413);
+            return;
+        }
+        if !guard.grow(data.len()) {
+            vless::reject(&mut respond, 503);
             return;
         }
         body.extend_from_slice(&data);
@@ -137,8 +206,9 @@ async fn upload(id: &str, seq: u64, mut recv: h2::RecvStream, mut respond: h2::s
         vless::reject(&mut respond, 503);
         return;
     };
-    // waiting here is the upload backpressure
-    let sent = tokio::time::timeout(UNCLAIMED_TIMEOUT, session.tx.send((seq, body))).await;
+    // waiting here is the upload backpressure; on timeout the packet (and
+    // its guard) is dropped, releasing the budget
+    let sent = tokio::time::timeout(UNCLAIMED_TIMEOUT, session.tx.send((seq, body, guard))).await;
     vless::reject(&mut respond, if matches!(sent, Ok(Ok(()))) { 200 } else { 410 });
 }
 
@@ -183,6 +253,7 @@ async fn relay(
 ) -> Result<(), String> {
     let mut order = Reorder::default();
     let mut plain = Vec::new();
+    let mut held: Vec<UploadGuard> = Vec::new();
 
     let request = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
@@ -193,7 +264,7 @@ async fn relay(
                 return Err("vless header too long".into());
             }
             let packet = rx.recv().await.ok_or("closed during handshake")?;
-            order.push(packet, &mut plain)?;
+            order.push(packet, &mut plain, &mut held)?;
         }
     })
     .await
@@ -216,9 +287,10 @@ async fn relay(
                 target_write.write_all(&out).await.map_err(|e| e.to_string())?;
                 out.clear();
             }
+            held.clear(); // written (or empty): release the budget
             let packet = rx.recv().await.ok_or("session closed")?;
             active.store(true, Ordering::Relaxed);
-            order.push(packet, &mut out)?;
+            order.push(packet, &mut out, &mut held)?;
         }
     };
 
@@ -261,15 +333,48 @@ async fn relay(
 mod tests {
     use super::*;
 
+    fn test_budget(limit: usize) -> &'static Budget {
+        Box::leak(Box::new(Budget { used: AtomicUsize::new(0), limit }))
+    }
+
+    fn packet(budget: &'static Budget, seq: u64, data: &[u8]) -> Packet {
+        let mut guard = UploadGuard { budget, bytes: 0 };
+        assert!(guard.grow(data.len()));
+        (seq, data.to_vec(), guard)
+    }
+
     #[test]
     fn reorder_posts() {
+        let budget = test_budget(1024);
         let mut r = Reorder::default();
         let mut out = Vec::new();
-        r.push((1, b"b".to_vec()), &mut out).unwrap();
+        let mut held = Vec::new();
+        r.push(packet(budget, 1, b"b"), &mut out, &mut held).unwrap();
         assert!(out.is_empty());
-        r.push((0, b"a".to_vec()), &mut out).unwrap();
-        r.push((0, b"dup".to_vec()), &mut out).unwrap();
+        assert_eq!(budget.used.load(Ordering::Relaxed), 1); // pending counts
+        r.push(packet(budget, 0, b"a"), &mut out, &mut held).unwrap();
+        r.push(packet(budget, 0, b"dup"), &mut out, &mut held).unwrap();
         assert_eq!(out, b"ab");
+        assert_eq!(budget.used.load(Ordering::Relaxed), 2); // dup released
+        held.clear(); // caller wrote `out`
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn upload_budget_cap_and_release() {
+        let budget = test_budget(100);
+        let mut a = UploadGuard { budget, bytes: 0 };
+        assert!(a.grow(60));
+        let mut b = UploadGuard { budget, bytes: 0 };
+        assert!(!b.grow(41)); // 60 + 41 > 100: rejected, nothing reserved
+        assert_eq!(budget.used.load(Ordering::Relaxed), 60);
+        assert!(b.grow(40)); // exactly at the cap
+        assert!(!a.grow(1));
+        drop(a); // session cleanup / timeout path
+        assert_eq!(budget.used.load(Ordering::Relaxed), 40);
+        assert!(b.grow(60));
+        drop(b);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
     }
 
     #[test]

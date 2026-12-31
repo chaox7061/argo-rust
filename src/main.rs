@@ -111,9 +111,14 @@ fn tls_config() -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
+fn main() {
+    // current_thread: the target is a 1-core small box; a thread pool only
+    // adds stacks and context switches. Nothing here blocks or needs Send.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    if let Err(e) = runtime.block_on(run()) {
         eprintln!("error: {}", e);
         std::process::exit(1);
     }
