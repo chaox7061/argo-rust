@@ -1,5 +1,5 @@
 #!/bin/sh
-# argo-rust v1.4 installer: sh argo-rust.sh <TUNNEL_TOKEN> <local_ws_port>
+# argo-rust v1.5 installer: sh argo-rust.sh <TUNNEL_TOKEN> <local_ws_port>
 set -e
 TOKEN=$1; PORT=${2:-18081}
 [ -n "$TOKEN" ] || { echo "usage: sh argo-rust.sh <TUNNEL_TOKEN> [port]"; exit 1; }
@@ -8,7 +8,7 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
-curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-rust/v1.4/bin/argo-rust-$ARCH" -o /usr/local/bin/argo-rust.new
+curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-rust/v1.5/bin/argo-rust-$ARCH" -o /usr/local/bin/argo-rust.new
 chmod +x /usr/local/bin/argo-rust.new
 mv /usr/local/bin/argo-rust.new /usr/local/bin/argo-rust
 umask 077
@@ -53,4 +53,4 @@ EOS
   systemctl restart argo-rust
 fi
 sleep 5
-echo "argo-rust v1.4 installed, forward 127.0.0.1:$PORT"
+echo "argo-rust v1.5 installed, forward 127.0.0.1:$PORT"

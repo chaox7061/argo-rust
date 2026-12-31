@@ -454,7 +454,12 @@ async fn control_stream(
                 let len = data.len();
                 buf.extend_from_slice(&data);
                 let _ = recv.flow_control().release_capacity(len);
-                while let Some(flen) = capnp::framed_len(&buf) {
+                loop {
+                    let flen = match capnp::framed_len(&buf) {
+                        Ok(Some(flen)) => flen,
+                        Ok(None) => break,
+                        Err(e) => return Event::Closed(format!("control rpc: {}", e)),
+                    };
                     if flen > 1 << 20 { return Event::Closed("oversized rpc message".into()); }
                     if buf.len() < flen { break; }
                     let msg: Vec<u8> = buf.drain(..flen).collect();
@@ -473,6 +478,11 @@ async fn control_stream(
                         Ok(None) => {}
                         Err(e) => return Event::Closed(format!("control rpc: {}", e)),
                     }
+                }
+                // Whatever remains is one incomplete message (<=1MB) or a
+                // partial header (<=264B); anything bigger is a broken peer.
+                if buf.len() > (1 << 20) + 512 {
+                    return Event::Closed("control buffer overflow".into());
                 }
             }
             _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => {

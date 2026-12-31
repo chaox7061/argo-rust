@@ -180,7 +180,7 @@ mod tests {
             num_previous_attempts: 0,
         };
         let msg = register_call_message(1, &cred(), &opts);
-        assert_eq!(framed_len(&msg), Some(msg.len()));
+        assert_eq!(framed_len(&msg), Ok(Some(msg.len())));
         let r = Reader::parse(&msg).unwrap();
         let root = r.root().unwrap();
         assert_eq!(r.u16(root, 0), 2); // call

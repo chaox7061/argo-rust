@@ -124,20 +124,25 @@ fn list_ptr(ptr_word: usize, target: usize, elem_size: u64, count: usize) -> u64
 }
 
 /// Length of a framed message at the start of `buf`, if complete header present.
-pub fn framed_len(buf: &[u8]) -> Option<usize> {
+/// Err on a segment count no legitimate message can have, so the caller can
+/// drop the connection instead of buffering forever waiting for the header.
+pub fn framed_len(buf: &[u8]) -> Result<Option<usize>, String> {
     if buf.len() < 4 {
-        return None;
+        return Ok(None);
     }
     let segs = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize + 1;
-    let header_words = (segs + 1) / 2; // (count + sizes) padded to word
+    if segs > 64 {
+        return Err("too many segments".into());
+    }
+    let header_words = (segs + 2) / 2; // (count + sizes) padded to word
     if buf.len() < 4 + segs * 4 {
-        return None;
+        return Ok(None);
     }
     let mut total_words = 0usize;
     for i in 0..segs {
         total_words += u32::from_le_bytes(buf[4 + i * 4..8 + i * 4].try_into().unwrap()) as usize;
     }
-    Some(header_words * 8 + total_words * 8)
+    Ok(Some(header_words * 8 + total_words * 8))
 }
 
 pub struct Reader<'a> {
@@ -161,7 +166,7 @@ impl<'a> Reader<'a> {
         if segs > 64 {
             return Err("too many segments".into());
         }
-        let header = ((segs + 1) / 2) * 8;
+        let header = ((segs + 2) / 2) * 8;
         let mut segments = Vec::new();
         let mut at = header;
         for i in 0..segs {
@@ -316,7 +321,7 @@ mod tests {
         b.set_text(root + 1, "hello");
         b.set_data(root + 2, &[1, 2, 3, 4, 5]);
         let msg = b.finish();
-        assert_eq!(framed_len(&msg), Some(msg.len()));
+        assert_eq!(framed_len(&msg), Ok(Some(msg.len())));
         let r = Reader::parse(&msg).unwrap();
         let s = r.root().unwrap();
         assert_eq!(r.u16(s, 0), 8);
@@ -345,12 +350,36 @@ mod tests {
     }
 
     #[test]
+    fn two_segment_message() {
+        // Even segment count: header is count + 2 sizes = 12 bytes, padded to 16.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&1u32.to_le_bytes()); // 2 segments
+        msg.extend_from_slice(&2u32.to_le_bytes()); // seg0: 2 words
+        msg.extend_from_slice(&1u32.to_le_bytes()); // seg1: 1 word
+        msg.extend_from_slice(&0u32.to_le_bytes()); // padding
+        msg.extend_from_slice(&(1u64 << 32).to_le_bytes()); // root struct ptr: 1 data word, 0 ptrs
+        msg.extend_from_slice(&0xdeadbeefu64.to_le_bytes());
+        msg.extend_from_slice(&0u64.to_le_bytes()); // seg1 filler
+        assert_eq!(msg.len(), 40);
+        assert_eq!(framed_len(&msg), Ok(Some(40)));
+        let r = Reader::parse(&msg).unwrap();
+        let s = r.root().unwrap();
+        assert_eq!(r.u32(s, 0), 0xdeadbeef);
+    }
+
+    #[test]
+    fn framed_len_rejects_huge_segment_count() {
+        assert!(framed_len(&64u32.to_le_bytes()).is_err()); // 65 segments
+        assert!(framed_len(&u32::MAX.to_le_bytes()).is_err());
+    }
+
+    #[test]
     fn framed_len_partial() {
-        assert_eq!(framed_len(&[0, 0]), None);
+        assert_eq!(framed_len(&[0, 0]), Ok(None));
         let mut b = Builder::new();
         let root = b.struct_(1, 0);
         b.set_root(root, 1, 0);
         let msg = b.finish();
-        assert_eq!(framed_len(&msg[..8]), Some(msg.len()));
+        assert_eq!(framed_len(&msg[..8]), Ok(Some(msg.len())));
     }
 }
