@@ -5,7 +5,7 @@ TOKEN=$1; PORT=${2:-18081}
 [ -n "$TOKEN" ] || { echo "usage: sh argo-rust.sh <TUNNEL_TOKEN> [port]"; exit 1; }
 case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
-  aarch64|arm64) ARCH=arm64 ;;
+  aarch64|arm64) echo "arm64 binary not in v1"; exit 1 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
 curl -fsSL "https://raw.githubusercontent.com/chaox7061/argo-rust/v1/bin/argo-rust-$ARCH" -o /usr/local/bin/argo-rust.new
