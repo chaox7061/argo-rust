@@ -6,7 +6,9 @@ mod token;
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
 
 const H2_EDGE_SNI: &str = "h2.cftunnel.com";
 const HDR_UPGRADE: &str = "cf-cloudflared-proxy-connection-upgrade";
@@ -27,6 +29,7 @@ struct Args {
     dns_server: SocketAddr,
     region: String,
     conn_index: u8,
+    ha: u8,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -37,6 +40,7 @@ fn parse_args() -> Result<Args, String> {
         dns_server: "1.1.1.1:53".parse().unwrap(),
         region: String::new(),
         conn_index: 0,
+        ha: 2,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -48,13 +52,17 @@ fn parse_args() -> Result<Args, String> {
             "--dns" => args.dns_server = val()?.parse().map_err(|_| "bad --dns addr")?,
             "--region" => args.region = val()?,
             "--conn-index" => args.conn_index = val()?.parse().map_err(|_| "bad --conn-index")?,
+            "--ha" => args.ha = val()?.parse().map_err(|_| "bad --ha")?,
             "-h" | "--help" => {
-                println!("usage: argo-rust-poc --token <TOKEN> [--forward 127.0.0.1:PORT] [--edge IP:7844] [--dns 1.1.1.1:53] [--region us] [--conn-index 0]");
+                println!("usage: argo-rust-poc --token <TOKEN> [--forward 127.0.0.1:PORT] [--edge IP:7844] [--dns 1.1.1.1:53] [--region us]  [--conn-index 0] [--ha 2]");
                 println!("token also via TUNNEL_TOKEN env. Without --forward, data streams get an echo response.");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown arg {}", other)),
         }
+    }
+    if args.ha == 0 || args.ha > 8 {
+        return Err("--ha must be 1..=8".into());
     }
     if args.token.is_empty() {
         return Err("missing --token / TUNNEL_TOKEN".into());
@@ -88,50 +96,207 @@ async fn main() {
     }
 }
 
+enum Event {
+    Registered(String),
+    Rejected { cause: String, retry_after: Duration },
+    Closed(String),
+    Unregistered,
+}
+
+enum ConnError {
+    Fatal(String),
+    Retry(String, Duration),
+}
+
+fn retry(msg: impl Into<String>) -> ConnError {
+    ConnError::Retry(msg.into(), Duration::ZERO)
+}
+
+/// SIGINT (ctrl-c) and SIGTERM (OpenRC / systemd stop) both unregister.
+fn shutdown_signal() -> Result<watch::Receiver<bool>, String> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! { _ = term.recv() => {} _ = int.recv() => {} }
+        eprintln!("shutting down, unregistering");
+        let _ = tx.send(true);
+        std::future::pending::<()>().await; // keep the sender alive
+    });
+    Ok(rx)
+}
+
 async fn run() -> Result<(), String> {
     let args = parse_args()?;
     let cred = Arc::new(token::parse_token(&args.token)?);
     eprintln!("tunnel {} account {}", token::format_uuid(&cred.tunnel_id), cred.account_tag);
+    let tls = Arc::new(tls_config()?);
+    let connector_id = token::random_uuid(); // stable across reconnects
+    let shutdown = shutdown_signal()?;
+    let mut stop = shutdown.clone();
+    let stopped = async move {
+        let _ = stop.wait_for(|v| *v).await;
+    };
+    tokio::pin!(stopped);
 
-    let edge = match args.edge {
-        Some(e) => e,
-        None => {
-            let regions = dns::discover_edge(args.dns_server, &args.region).await?;
-            eprintln!("discovered {} region(s), first: {:?}", regions.len(), regions[0]);
-            regions[0][0]
+    let args = Arc::new(args);
+    let serve = async {
+        // HA: N independent connections (conn_index base..base+N-1), each
+        // with its own reconnect backoff and edge rotation offset. A Fatal
+        // (e.g. Unauthorized) stops only that connection; the process exits
+        // with the error only if every connection ends Fatal. Shutdown is
+        // shared: each control stream unregisters itself.
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..args.ha {
+            let args = args.clone();
+            let cred = cred.clone();
+            let tls = tls.clone();
+            let shutdown = shutdown.clone();
+            tasks.spawn(async move {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(500 * i as u64)).await;
+                }
+                let conn_index = args.conn_index.wrapping_add(i);
+                let mut failures: u32 = 0;
+                let mut next_edge: usize = i as usize;
+                loop {
+                    let mut registered = false;
+                    let result = match pick_edge(&args, next_edge).await {
+                        Ok(edge) => {
+                            let attempts = failures.min(255) as u8;
+                            run_connection(&args, conn_index, edge, cred.clone(), connector_id, attempts, tls.clone(), shutdown.clone(), &mut registered).await
+                        }
+                        Err(e) => Err(retry(e)),
+                    };
+                    match result {
+                        Ok(()) => return Ok(()),
+                        Err(ConnError::Fatal(e)) => {
+                            eprintln!("[conn {}] fatal, stopping this connection: {}", conn_index, e);
+                            return Err(e);
+                        }
+                        Err(ConnError::Retry(e, min_delay)) => {
+                            if registered {
+                                failures = 0;
+                            }
+                            let delay = Duration::from_secs(1u64 << failures.min(6)).min(Duration::from_secs(60)).max(min_delay);
+                            eprintln!("[conn {}] {}; reconnecting in {}s", conn_index, e, delay.as_secs());
+                            failures = failures.saturating_add(1);
+                            next_edge = next_edge.wrapping_add(args.ha as usize);
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                }
+            });
+        }
+        let mut first_fatal: Option<String> = None;
+        let mut any_ok = false;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(())) => any_ok = true,
+                Ok(Err(e)) => {
+                    if first_fatal.is_none() {
+                        first_fatal = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_fatal.is_none() {
+                        first_fatal = Some(format!("connection task panicked: {}", e));
+                    }
+                }
+            }
+        }
+        if any_ok {
+            Ok(())
+        } else {
+            Err(first_fatal.unwrap_or_else(|| "all connections ended".into()))
         }
     };
 
-    let tcp = tokio::net::TcpStream::connect(edge).await.map_err(|e| format!("connect edge {}: {}", edge, e))?;
+    tokio::select! {
+        r = serve => r,
+        // bound shutdown time even if we are connecting or backing off
+        _ = async { stopped.await; tokio::time::sleep(Duration::from_secs(3)).await } => Ok(()),
+    }
+}
+
+/// `--edge` if given, otherwise rediscover and rotate, alternating regions.
+async fn pick_edge(args: &Args, n: usize) -> Result<SocketAddr, String> {
+    if let Some(e) = args.edge {
+        return Ok(e);
+    }
+    let regions = dns::discover_edge(args.dns_server, &args.region).await?;
+    let longest = regions.iter().map(Vec::len).max().unwrap_or(0);
+    let all: Vec<SocketAddr> = (0..longest)
+        .flat_map(|i| regions.iter().filter_map(move |r| r.get(i).copied()))
+        .collect();
+    all.get(n % all.len().max(1)).copied().ok_or_else(|| "no edge addresses".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connection(
+    args: &Args,
+    conn_index: u8,
+    edge: SocketAddr,
+    cred: Arc<token::Credentials>,
+    connector_id: [u8; 16],
+    attempts: u8,
+    tls_cfg: Arc<rustls::ClientConfig>,
+    shutdown: watch::Receiver<bool>,
+    registered: &mut bool,
+) -> Result<(), ConnError> {
+    let limit = Duration::from_secs(10);
+    let tcp = tokio::time::timeout(limit, tokio::net::TcpStream::connect(edge))
+        .await
+        .map_err(|_| retry(format!("connect edge {}: timeout", edge)))?
+        .map_err(|e| retry(format!("connect edge {}: {}", edge, e)))?;
+    let _ = tcp.set_nodelay(true);
     let local_ip = tcp.local_addr().ok().map(|a| match a.ip() {
         std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
         std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
     });
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config()?));
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
     let server_name = rustls::pki_types::ServerName::try_from(H2_EDGE_SNI).unwrap();
-    let tls = connector.connect(server_name, tcp).await.map_err(|e| format!("tls handshake: {}", e))?;
-    eprintln!("tls to {} ok, alpn={:?}", edge, tls.get_ref().1.alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned()));
-
-    let mut h2conn = h2::server::Builder::new()
-        .max_concurrent_streams(u32::MAX)
-        .handshake(tls)
+    let tls = tokio::time::timeout(limit, connector.connect(server_name, tcp))
         .await
-        .map_err(|e| format!("h2 handshake: {}", e))?;
+        .map_err(|_| retry("tls handshake: timeout"))?
+        .map_err(|e| retry(format!("tls handshake: {}", e)))?;
+    eprintln!("[conn {}] tls to {} ok", conn_index, edge);
 
-    let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut reg_tx = Some(reg_tx);
+    // Default 64 KiB windows cap upload at about 64 KiB per RTT per stream.
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(u32::MAX)
+        .initial_window_size(1 << 20)
+        .initial_connection_window_size(8 << 20);
+    let mut h2conn = tokio::time::timeout(limit, builder.handshake::<_, Bytes>(tls))
+        .await
+        .map_err(|_| retry("h2 handshake: timeout"))?
+        .map_err(|e| retry(format!("h2 handshake: {}", e)))?;
+
+    let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
+
+    // Detect half-dead connections (NAT timeouts and the like).
+    if let Some(mut pinger) = h2conn.ping_pong() {
+        let tx = events_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                match tokio::time::timeout(Duration::from_secs(15), pinger.ping(h2::Ping::opaque())).await {
+                    Ok(Ok(_)) => {}
+                    _ => {
+                        let _ = tx.send(Event::Closed("h2 ping failed".into()));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let register_deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(register_deadline);
     let forward = args.forward;
-    let conn_index = args.conn_index;
 
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        eprintln!("ctrl-c, unregistering");
-        let _ = shutdown_tx.send(true);
-    });
-
-    let mut reg_rx = reg_rx;
-    let mut registered = false;
     loop {
         tokio::select! {
             accepted = h2conn.accept() => {
@@ -141,11 +306,12 @@ async fn run() -> Result<(), String> {
                         let is_tcp = req.headers().contains_key(HDR_TCP_SRC);
                         if upgrade == "control-stream" {
                             let cred = cred.clone();
-                            let tx = reg_tx.take();
-                            let rx = shutdown_rx.clone();
+                            let tx = events_tx.clone();
+                            let rx = shutdown.clone();
                             let lip = local_ip.clone();
                             tokio::spawn(async move {
-                                control_stream(req, respond, cred, conn_index, lip, tx, rx).await;
+                                let end = control_stream(req, respond, cred, conn_index, connector_id, attempts, lip, tx.clone(), rx).await;
+                                let _ = tx.send(end);
                             });
                         } else if upgrade == "update-configuration" {
                             tokio::spawn(async move { config_stream(req, respond).await; });
@@ -154,18 +320,27 @@ async fn run() -> Result<(), String> {
                             tokio::spawn(async move { data_stream(req, respond, forward, kind).await; });
                         }
                     }
-                    Some(Err(e)) => return Err(format!("h2 accept: {}", e)),
-                    None => return Err("edge closed h2 connection".into()),
+                    Some(Err(e)) => return Err(retry(format!("h2 accept: {}", e))),
+                    None => return Err(retry("edge closed h2 connection")),
                 }
             }
-            res = &mut reg_rx, if !registered => {
-                registered = true;
-                match res {
-                    Ok(Ok(info)) => eprintln!("registered: {}", info),
-                    Ok(Err(e)) => return Err(format!("registration failed: {}", e)),
-                    Err(_) => return Err("control stream ended before registration".into()),
+            Some(event) = events.recv() => match event {
+                Event::Registered(info) => {
+                    *registered = true;
+                    eprintln!("[conn {}] registered: {}", conn_index, info);
                 }
-            }
+                Event::Rejected { cause, retry_after } => {
+                    let msg = format!("registration failed: {}", cause);
+                    return Err(if cause.starts_with("Unauthorized") {
+                        ConnError::Fatal(msg)
+                    } else {
+                        ConnError::Retry(msg, retry_after)
+                    });
+                }
+                Event::Closed(why) => return Err(retry(why)),
+                Event::Unregistered => return Ok(()),
+            },
+            _ = &mut register_deadline, if !*registered => return Err(retry("registration timeout")),
         }
     }
 }
@@ -192,86 +367,80 @@ async fn send_all(send: &mut h2::SendStream<Bytes>, data: Bytes, end: bool) -> R
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn control_stream(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
     cred: Arc<token::Credentials>,
     conn_index: u8,
+    connector_id: [u8; 16],
+    num_previous_attempts: u8,
     local_ip: Option<Vec<u8>>,
-    reg_tx: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) {
+    events: mpsc::UnboundedSender<Event>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Event {
     let resp = http::Response::builder().status(200).body(()).unwrap();
     let mut send = match respond.send_response(resp, false) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("control-stream respond: {}", e);
-            return;
-        }
+        Err(e) => return Event::Closed(format!("control-stream respond: {}", e)),
     };
     let mut recv = req.into_body();
 
     let opts = rpc::RegisterOptions {
         conn_index,
-        connector_id: token::random_uuid(),
+        connector_id,
         features: &["serialized_headers", "allow_remote_config"],
         version: "argo-rust-poc",
         arch: ARCH,
         origin_local_ip: local_ip,
-        num_previous_attempts: 0,
+        num_previous_attempts,
     };
     if let Err(e) = send_all(&mut send, Bytes::from(rpc::bootstrap_message(0)), false).await {
-        eprintln!("send bootstrap: {}", e);
-        return;
+        return Event::Closed(format!("send bootstrap: {}", e));
     }
     if let Err(e) = send_all(&mut send, Bytes::from(rpc::register_call_message(1, &cred, &opts)), false).await {
-        eprintln!("send register call: {}", e);
-        return;
+        return Event::Closed(format!("send register call: {}", e));
     }
 
     let mut buf: Vec<u8> = Vec::new();
-    let mut reg_tx = reg_tx;
     loop {
         tokio::select! {
             chunk = recv.data() => {
-                match chunk {
-                    Some(Ok(data)) => {
-                        let len = data.len();
-                        buf.extend_from_slice(&data);
-                        let _ = recv.flow_control().release_capacity(len);
-                        while let Some(flen) = capnp::framed_len(&buf) {
-                            if buf.len() < flen { break; }
-                            let msg: Vec<u8> = buf.drain(..flen).collect();
-                            match rpc::parse_return(&msg, 1) {
-                                Ok(Some(rpc::RegistrationOutcome::Connected { connection_id, location, remotely_managed })) => {
-                                    let info = format!("location={} connection={} remotely_managed={}",
-                                        location, token::format_uuid(&connection_id), remotely_managed);
-                                    if let Some(tx) = reg_tx.take() { let _ = tx.send(Ok(info)); }
-                                    let _ = send_all(&mut send, Bytes::from(rpc::finish_message(1)), false).await;
-                                }
-                                Ok(Some(rpc::RegistrationOutcome::Error { cause, retry_after_ns, should_retry })) => {
-                                    let info = format!("cause={} should_retry={} retry_after_ns={}", cause, should_retry, retry_after_ns);
-                                    if let Some(tx) = reg_tx.take() { let _ = tx.send(Err(info)); }
-                                    return;
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    if let Some(tx) = reg_tx.take() { let _ = tx.send(Err(e.clone())); }
-                                    eprintln!("control rpc: {}", e);
-                                    return;
-                                }
-                            }
+                let data = match chunk {
+                    Some(Ok(data)) => data,
+                    Some(Err(e)) => return Event::Closed(format!("control recv: {}", e)),
+                    None => return Event::Closed("control stream closed by edge".into()),
+                };
+                let len = data.len();
+                buf.extend_from_slice(&data);
+                let _ = recv.flow_control().release_capacity(len);
+                while let Some(flen) = capnp::framed_len(&buf) {
+                    if flen > 1 << 20 { return Event::Closed("oversized rpc message".into()); }
+                    if buf.len() < flen { break; }
+                    let msg: Vec<u8> = buf.drain(..flen).collect();
+                    match rpc::parse_return(&msg, 1) {
+                        Ok(Some(rpc::RegistrationOutcome::Connected { connection_id, location, remotely_managed })) => {
+                            let info = format!("location={} connection={} remotely_managed={}",
+                                location, token::format_uuid(&connection_id), remotely_managed);
+                            let _ = events.send(Event::Registered(info));
+                            let _ = send_all(&mut send, Bytes::from(rpc::finish_message(1)), false).await;
                         }
+                        Ok(Some(rpc::RegistrationOutcome::Error { cause, retry_after_ns, should_retry })) => {
+                            eprintln!("edge should_retry={}", should_retry);
+                            let retry_after = Duration::from_nanos(retry_after_ns.max(0) as u64);
+                            return Event::Rejected { cause, retry_after };
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Event::Closed(format!("control rpc: {}", e)),
                     }
-                    Some(Err(e)) => { eprintln!("control recv: {}", e); return; }
-                    None => { eprintln!("control stream closed by edge"); return; }
                 }
             }
-            _ = shutdown_rx.changed() => {
+            _ = async { let _ = shutdown_rx.wait_for(|v| *v).await; } => {
                 let _ = send_all(&mut send, Bytes::from(rpc::unregister_call_message(2)), false).await;
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 let _ = send_all(&mut send, Bytes::from(rpc::finish_message(2)), true).await;
-                std::process::exit(0);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return Event::Unregistered;
             }
         }
     }
@@ -331,7 +500,11 @@ async fn data_stream(
         .filter(|(n, _)| n.as_str() != HDR_UPGRADE && n.as_str() != HDR_TCP_SRC)
         .filter_map(|(n, v)| v.to_str().ok().map(|v| (n.to_string(), v.to_string())))
         .collect();
-    eprintln!("data stream [{}] {} {} headers={:?}", kind, method, uri, headers.iter().map(|(n,_)| n.as_str()).collect::<Vec<_>>());
+    // per-stream logs are opt-in: the log file is never rotated
+    let debug = std::env::var_os("ARGO_DEBUG").is_some();
+    if debug {
+        eprintln!("data stream [{}] {} {}", kind, method, uri);
+    }
     let mut recv = req.into_body();
 
     let Some(forward) = forward else {
@@ -370,6 +543,7 @@ async fn data_stream(
             return;
         }
     };
+    let _ = origin.set_nodelay(true);
     let raw_path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let path_owned;
     let path = if kind == "websocket" && !raw_path.contains("ed=") && headers.iter().any(|(n,_)| n.eq_ignore_ascii_case("sec-websocket-protocol")) {
@@ -401,7 +575,7 @@ async fn data_stream(
 
     // read origin response head
     let mut buf: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 8192];
+    let mut tmp = vec![0u8; 16 * 1024];
     let head_end = loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos + 4;
@@ -424,7 +598,9 @@ async fn data_stream(
     let resp_headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':').map(|(n, v)| (n.trim().to_string(), v.trim().to_string())))
         .collect();
-    eprintln!("origin status {} kind={}", status, kind);
+    if debug || status >= 400 {
+        eprintln!("origin status {} kind={}", status, kind);
+    }
     let h2_status = if status == 101 { 200 } else { status };
     let resp = http::Response::builder()
         .status(h2_status)
@@ -454,7 +630,12 @@ async fn data_stream(
         let _ = origin_write.shutdown().await;
     });
     loop {
-        match origin_read.read(&mut tmp).await {
+        let read = tokio::select! {
+            r = origin_read.read(&mut tmp) => r,
+            // stream reset or connection gone: don't hold an idle origin socket
+            _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => break,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if send_all(&mut send, Bytes::copy_from_slice(&tmp[..n]), false).await.is_err() {

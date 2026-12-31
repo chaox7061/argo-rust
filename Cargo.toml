@@ -14,3 +14,5 @@ bytes = "1"
 [profile.release]
 opt-level = "s"
 strip = true
+lto = true
+codegen-units = 1

@@ -114,7 +114,8 @@ pub fn parse_return(buf: &[u8], answer_id: u32) -> Result<Option<RegistrationOut
     let msg = r.root()?;
     match r.u16(msg, 0) {
         3 => {} // return
-        other => return Err(format!("unexpected rpc message discriminant {}", other)),
+        1 => return Err("rpc abort".into()),
+        _ => return Ok(None), // nothing else matters to us
     }
     let ret = r.ptr_struct(msg, 0)?.ok_or("return without body")?;
     if r.u32(ret, 0) != answer_id {

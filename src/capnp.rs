@@ -193,7 +193,7 @@ impl<'a> Reader<'a> {
         }
         match w & 3 {
             0 => {
-                let offset = ((w >> 2) & 0x3fff_ffff) as u32 as i32;
+                let offset = (w as u32 as i32) >> 2;
                 let target = (word_idx as i64 + 1 + offset as i64) as usize;
                 Ok(StructRef {
                     seg,
@@ -282,7 +282,7 @@ impl<'a> Reader<'a> {
         if w & 3 != 1 {
             return Err("not a list pointer".into());
         }
-        let offset = ((w >> 2) & 0x3fff_ffff) as u32 as i32;
+        let offset = (w as u32 as i32) >> 2;
         let target = (word_idx as i64 + 1 + offset as i64) as usize;
         let elem_size = (w >> 32) & 7;
         let count = (w >> 35) as usize;

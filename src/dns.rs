@@ -22,6 +22,7 @@ fn read_name(msg: &[u8], mut at: usize) -> Result<(String, usize), String> {
     let mut name = String::new();
     let mut jumped = false;
     let mut next = at;
+    let mut jumps = 0;
     loop {
         let len = *msg.get(at).ok_or("dns name overrun")? as usize;
         if len == 0 {
@@ -37,6 +38,10 @@ fn read_name(msg: &[u8], mut at: usize) -> Result<(String, usize), String> {
             }
             at = ((len & 0x3f) << 8) | b2;
             jumped = true;
+            jumps += 1;
+            if jumps > 16 {
+                return Err("dns pointer loop".into());
+            }
             continue;
         }
         let label = msg.get(at + 1..at + 1 + len).ok_or("dns label overrun")?;
@@ -75,6 +80,9 @@ pub fn parse_answers(msg: &[u8]) -> Result<Vec<Record>, String> {
         }
         let rtype = u16::from_be_bytes(msg[at..at + 2].try_into().unwrap());
         let rdlen = u16::from_be_bytes(msg[at + 8..at + 10].try_into().unwrap()) as usize;
+        if at + 10 + rdlen > msg.len() {
+            return Err("dns rdata overrun".into());
+        }
         out.push(Record { rtype, rdata_at: at + 10, rdata_len: rdlen });
         at += 10 + rdlen;
     }
