@@ -9,6 +9,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "ring",
  "rustls",
  "tokio",
  "tokio-rustls",

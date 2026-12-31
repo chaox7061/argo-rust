@@ -2,6 +2,8 @@ mod capnp;
 mod dns;
 mod rpc;
 mod token;
+mod vless;
+mod xhttp;
 
 use bytes::Bytes;
 use std::net::SocketAddr;
@@ -25,22 +27,34 @@ const ARCH: &str = "unknown";
 struct Args {
     token: String,
     forward: Option<SocketAddr>,
+    uuid: Option<[u8; 16]>,
+    xhttp_path: Option<Arc<str>>,
     edge: Option<SocketAddr>,
     dns_server: SocketAddr,
     region: String,
     conn_index: u8,
     ha: u8,
+    ws_path: Option<Arc<str>>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         token: std::env::var("TUNNEL_TOKEN").unwrap_or_default(),
         forward: None,
+        uuid: match std::env::var("VLESS_UUID") {
+            Ok(v) if !v.is_empty() => Some(token::parse_uuid(&v)?),
+            _ => None,
+        },
+        xhttp_path: match std::env::var("XHTTP_PATH") {
+            Ok(v) if !v.is_empty() => Some(xhttp::normalize_path(&v)?),
+            _ => None,
+        },
         edge: None,
         dns_server: "1.1.1.1:53".parse().unwrap(),
         region: String::new(),
         conn_index: 0,
         ha: 2,
+        ws_path: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -48,13 +62,16 @@ fn parse_args() -> Result<Args, String> {
         match a.as_str() {
             "--token" => args.token = val()?,
             "--forward" => args.forward = Some(val()?.parse().map_err(|_| "bad --forward addr")?),
+            "--uuid" => args.uuid = Some(token::parse_uuid(&val()?)?),
+            "--xhttp-path" => args.xhttp_path = Some(xhttp::normalize_path(&val()?)?),
             "--edge" => args.edge = Some(val()?.parse().map_err(|_| "bad --edge addr")?),
             "--dns" => args.dns_server = val()?.parse().map_err(|_| "bad --dns addr")?,
             "--region" => args.region = val()?,
             "--conn-index" => args.conn_index = val()?.parse().map_err(|_| "bad --conn-index")?,
             "--ha" => args.ha = val()?.parse().map_err(|_| "bad --ha")?,
+            "--ws-path" => args.ws_path = Some(val()?.into()),
             "-h" | "--help" => {
-                println!("usage: argo-rust-poc --token <TOKEN> [--forward 127.0.0.1:PORT] [--edge IP:7844] [--dns 1.1.1.1:53] [--region us]  [--conn-index 0] [--ha 2]");
+                println!("usage: argo-rust-poc --token <TOKEN> [--uuid VLESS_UUID] [--xhttp-path /SECRET] [--forward 127.0.0.1:PORT] [--edge IP:7844] [--dns 1.1.1.1:53] [--region us] [--conn-index 0]");
                 println!("token also via TUNNEL_TOKEN env. Without --forward, data streams get an echo response.");
                 std::process::exit(0);
             }
@@ -63,6 +80,12 @@ fn parse_args() -> Result<Args, String> {
     }
     if args.ha == 0 || args.ha > 8 {
         return Err("--ha must be 1..=8".into());
+    }
+    // XHTTP defaults to the WS path so one secret path serves both modes
+    if args.xhttp_path.is_none() {
+        if let Some(p) = &args.ws_path {
+            args.xhttp_path = xhttp::normalize_path(p).ok();
+        }
     }
     if args.token.is_empty() {
         return Err("missing --token / TUNNEL_TOKEN".into());
@@ -142,11 +165,6 @@ async fn run() -> Result<(), String> {
 
     let args = Arc::new(args);
     let serve = async {
-        // HA: N independent connections (conn_index base..base+N-1), each
-        // with its own reconnect backoff and edge rotation offset. A Fatal
-        // (e.g. Unauthorized) stops only that connection; the process exits
-        // with the error only if every connection ends Fatal. Shutdown is
-        // shared: each control stream unregisters itself.
         let mut tasks = tokio::task::JoinSet::new();
         for i in 0..args.ha {
             let args = args.clone();
@@ -209,7 +227,7 @@ async fn run() -> Result<(), String> {
         if any_ok {
             Ok(())
         } else {
-            Err(first_fatal.unwrap_or_else(|| "all connections ended".into()))
+            Err(first_fatal.unwrap_or_else(|| "all connections failed".into()))
         }
     };
 
@@ -261,7 +279,7 @@ async fn run_connection(
         .await
         .map_err(|_| retry("tls handshake: timeout"))?
         .map_err(|e| retry(format!("tls handshake: {}", e)))?;
-    eprintln!("[conn {}] tls to {} ok", conn_index, edge);
+    eprintln!("tls to {} ok", edge);
 
     // Default 64 KiB windows cap upload at about 64 KiB per RTT per stream.
     let mut builder = h2::server::Builder::new();
@@ -296,6 +314,8 @@ async fn run_connection(
     let register_deadline = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(register_deadline);
     let forward = args.forward;
+    let uuid = args.uuid;
+    let _ = conn_index;
 
     loop {
         tokio::select! {
@@ -317,7 +337,22 @@ async fn run_connection(
                             tokio::spawn(async move { config_stream(req, respond).await; });
                         } else {
                             let kind = if upgrade == "websocket" { "websocket" } else if is_tcp { "tcp" } else { "http" };
-                            tokio::spawn(async move { data_stream(req, respond, forward, kind).await; });
+                            let xpath = args.xhttp_path.clone();
+                            let wspath = args.ws_path.clone();
+                            tokio::spawn(async move {
+                                match uuid {
+                                    Some(id) if kind == "websocket" && wspath.as_deref().is_none_or(|p| req.uri().path() == p) => vless::serve(req, respond, id).await,
+                                    Some(id) if kind == "http" && xpath.as_deref().is_some_and(|p| req.uri().path().starts_with(p)) => {
+                                        xhttp::serve(req, respond, xpath.unwrap(), id).await
+                                    }
+                                    // built-in mode without a fallback origin: plain 404, no echo
+                                    Some(_) if forward.is_none() => {
+                                        let mut respond = respond;
+                                        vless::reject(&mut respond, 404);
+                                    }
+                                    _ => data_stream(req, respond, forward, kind).await,
+                                }
+                            });
                         }
                     }
                     Some(Err(e)) => return Err(retry(format!("h2 accept: {}", e))),
@@ -327,7 +362,7 @@ async fn run_connection(
             Some(event) = events.recv() => match event {
                 Event::Registered(info) => {
                     *registered = true;
-                    eprintln!("[conn {}] registered: {}", conn_index, info);
+                    eprintln!("registered: {}", info);
                 }
                 Event::Rejected { cause, retry_after } => {
                     let msg = format!("registration failed: {}", cause);

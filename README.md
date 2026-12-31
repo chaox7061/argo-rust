@@ -18,11 +18,13 @@ argo-rust --token <TUNNEL_TOKEN> --forward 127.0.0.1:18081
 ## Install (v1)
 
 ```
-curl -fsSL https://raw.githubusercontent.com/chaox7061/argo-rust/v1.1/scripts/argo-rust.sh -o t.sh && sh t.sh <TUNNEL_TOKEN> <本地WS端口>
+curl -fsSL https://raw.githubusercontent.com/chaox7061/argo-rust/v1.2/scripts/argo-rust.sh -o t.sh && sh t.sh <TUNNEL_TOKEN> <本地WS端口>
 ```
 
 Verified 2026-12-31 on hk01 (Alpine, NAT): registered hkg09,
 VLESS-WS through tunnel works, RSS ~2.8-4.4MB.
 
-v1.1: HA multi-connection (--ha N, default 2), reconnect with backoff,
-SIGTERM unregister, TCP_NODELAY, LTO. Not yet: TCP/UDP data plane.
+v1.2: built-in VLESS server (WS + XHTTP packet-up, TCP) — single process,
+no local origin needed: --uuid <UUID> --ws-path /path.
+v1.1: HA multi-connection (--ha N, default 2), reconnect with backoff.
+Not yet: UDP, TCP/UDP tunnel data plane.
